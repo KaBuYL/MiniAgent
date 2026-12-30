@@ -51,6 +51,10 @@ pre{background:#f4f6fa;padding:10px;font-size:13px}
 </form>
 <div id="status" role="status"></div>
 <small id="model"></small>
+<details id="historySummary" hidden>
+<summary id="coverage"></summary>
+<p id="summaryText"></p>
+</details>
 <div id="todos"></div>
 </main>
 <p id="error" role="alert"></p>
@@ -71,6 +75,8 @@ function signedOut() {
   $('login').hidden = false
   $('messages').replaceChildren()
   $('todos').replaceChildren()
+  $('historySummary').open = false
+  $('summaryText').textContent = ''
   $('text').value = ''
 }
 async function api(path, data={}) {
@@ -98,6 +104,10 @@ function render(state) {
     add(messages,'p',turn.answer || '尚未完成，请稍后刷新','assistant')
   }
   messages.scrollTop = messages.scrollHeight
+  const covered = state.summarized_until || 0
+  $('historySummary').hidden = !covered
+  $('coverage').textContent = '对话摘要 · 已合并前 ' + covered + ' 轮'
+  $('summaryText').textContent = covered ? state.summary : ''
   $('todos').replaceChildren()
   add($('todos'),'b','本会话待办 · '+state.todos.length)
   for(const todo of state.todos)

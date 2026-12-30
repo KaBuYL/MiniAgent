@@ -29,6 +29,27 @@ def check():
     assert ask("用搜索工具搜索关键词 Ollama", ["search"])[0]["result"]["hits"]
 
 
+def check_summary():
+    """Only the first turn mentions the code. After two merges only the summary can supply it."""
+    sid = storage.create("demo")
+    folder, _ = storage.locate("demo", sid)
+    facts = ["本次展览的项目代号是青柠742。", "地点定在上海。", "展期三天。", "展厅在二楼。",
+             "主题是植物摄影。", "门票免费。", "现场提供饮用水。", "入口在东门。", "周一闭馆。",
+             "海报用白色。", "有志愿者带队。", "无需预约。", "手册用中文。", "可以拍照。", "禁止闪光灯。"]
+    for i, fact in enumerate(facts, 1):
+        if i == 11:
+            runtime.chat("demo", sid, "请只回复收到。")
+            state = storage.read(folder / "state.json")
+            assert state["summarized_until"] == 6 and "742" in state["summary"], state["summary"]
+        runtime.chat("demo", sid, fact, lambda _: {"content": "好的。"})
+    turn = runtime.chat("demo", sid, "这次展览的项目代号是什么？")
+    state = storage.read(folder / "state.json")
+    print("摘要覆盖轮数", state["summarized_until"], "追问结果", turn["answer"])
+    assert state["summarized_until"] == 12 and "742" in state["summary"], state["summary"]
+    assert turn["status"] == "success" and "742" in turn["answer"]
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, patch.object(storage, "ROOT", Path(tmp)):
         check()
+        check_summary()

@@ -1,4 +1,5 @@
 """Offline tests exercise real tools, disk and HTTP with a scripted model."""
+import io
 import json
 import tempfile
 import threading
@@ -21,7 +22,10 @@ def action(name, **args):
 
 def scripted(*answers):
     responses = iter(answers)
-    return lambda messages: next(responses)
+
+    def model(messages, *, summary=False):
+        return {"content": "较早的对话"} if summary else next(responses)
+    return model
 
 
 class AgentTest(unittest.TestCase):
@@ -39,6 +43,145 @@ class AgentTest(unittest.TestCase):
 
     def state(self):
         return storage.read(self.folder / "state.json")
+
+    def seed_history(self, count, *, first=1):
+        for i in range(first, first + count):
+            self.ask(f"问题[{i}]", {"content": f"回答[{i}]"})
+
+    def test_incremental_summary_across_two_windows(self):
+        self.seed_history(9)
+        requests = []
+        summaries = iter(["方案定为蓝色", "方案定为蓝色，周五交付"])
+
+        def reply(req, timeout):
+            body = json.loads(req.data)
+            requests.append(body)
+            content = "已收到" if "tools" in body else next(summaries)
+            return io.BytesIO(json.dumps({"message": {"content": content}}).encode())
+
+        with patch.object(runtime, "urlopen", reply):
+            runtime.chat("alice", self.sid, "问题[10]")
+            self.assertEqual(len(requests), 1)
+            runtime.chat("alice", self.sid, "问题[11]")
+            state = self.state()
+            self.assertEqual(state["summary"], "方案定为蓝色")
+            self.assertEqual(state["summarized_until"], 6)
+            self.assertEqual(len(requests), 3)
+            self.assertNotIn("tools", requests[1])
+            source = requests[1]["messages"][-1]["content"]
+            self.assertIn("问题[1]", source)
+            self.assertIn("回答[6]", source)
+            self.assertNotIn("问题[7]", source)
+            messages = requests[2]["messages"]
+            self.assertIn("方案定为蓝色", messages[0]["content"])
+            self.assertEqual([m["content"] for m in messages if m["role"] == "user"],
+                             ["问题[7]", "问题[8]", "问题[9]", "问题[10]", "问题[11]"])
+            self.seed_history(5, first=12)
+            runtime.chat("alice", self.sid, "问题[17]")
+        self.assertEqual(len(requests), 5)
+        source = requests[3]["messages"][-1]["content"]
+        self.assertIn("方案定为蓝色", source)
+        self.assertIn("问题[7]", source)
+        self.assertIn("回答[12]", source)
+        self.assertNotIn("问题[6]", source)
+        self.assertNotIn("问题[13]", source)
+        self.assertIn("周五交付", requests[4]["messages"][0]["content"])
+        self.assertEqual(self.state()["summarized_until"], 12)
+        self.assertEqual(len(self.state()["turns"]), 17)
+
+    def test_length_pressure_and_complete_tool_rounds(self):
+        self.ask("旧" * 1600, {"content": "旧答"})
+        self.ask("查上海天气", action("weather", city="上海"), {"content": "多云"})
+        self.ask("较新" * 750, {"content": "新答"})
+        requests = []
+
+        def model(messages, *, summary=False):
+            requests.append(messages)
+            if summary:
+                return {"content": "此前询问旧问题"}
+            if messages[-1]["role"] == "user":
+                return action("calculator", expression="4*5")
+            return {"content": "20"}
+
+        result = runtime.chat("alice", self.sid, "计算" * 800, model)
+        self.assertEqual(result["answer"], "20")
+        self.assertEqual(self.state()["summarized_until"], 1)
+        self.assertEqual(len(requests), 3)
+        self.assertIn("旧答", requests[0][-1]["content"])
+        self.assertNotIn("查上海天气", requests[0][-1]["content"])
+        for messages in requests[1:]:
+            ids = [c["id"] for m in messages for c in m.get("tool_calls", [])]
+            self.assertEqual(ids, [m["tool_call_id"] for m in messages if m["role"] == "tool"])
+            self.assertIn("查上海天气", [m["content"] for m in messages])
+
+    def test_summary_failure_falls_back_and_retries(self):
+        self.seed_history(16)
+        before = self.state()
+
+        def timeout(messages, *, summary=False):
+            if summary:
+                raise TimeoutError()
+            self.assertIn(before["summary"], messages[0]["content"])
+            self.assertEqual(messages[-2]["content"], "回答[16]")
+            return {"content": "仍能回复"}
+
+        result = runtime.chat("alice", self.sid, "继续", timeout)
+        self.assertEqual(result["answer"], "仍能回复")
+        for key in ("summary", "summarized_until"):
+            self.assertEqual(self.state()[key], before[key])
+        self.ask("下一次", {"content": "成功"})
+        self.assertEqual(self.state()["summarized_until"], 13)
+        logs = [json.loads(line) for line in (self.folder / "trace.jsonl").read_text(encoding="utf-8").splitlines()]
+        events = [row for row in logs if row["event"] == "summary"]
+        self.assertEqual([e["status"] for e in events], ["success", "error", "success"])
+        self.assertEqual(events[-1]["turns"], 7)
+        self.assertGreater(events[-1]["input_chars"], events[-1]["output_chars"])
+        self.assertGreaterEqual(events[-1]["elapsed_ms"], 0)
+
+    def test_legacy_history_batches_are_committed_together(self):
+        state = self.state()
+        state.pop("summarized_until", None)
+        state["summary"] = "旧版截断文本"
+        state["turns"] = [{"user": f"第{i}题" + "字" * 1400, "steps": [],
+                           "answer": "已答", "status": "success"} for i in range(1, 11)]
+        storage.save(self.folder / "state.json", state)
+        batches = []
+
+        def model(messages, *, summary=False):
+            if not summary:
+                return {"content": "正常回答"}
+            source = messages[-1]["content"]
+            self.assertNotIn("旧版截断文本", source)
+            batches.append(source)
+            return {"content": "中间摘要" if len(batches) == 1 else ""}
+
+        result = runtime.chat("alice", self.sid, "继续", model)
+        self.assertEqual(result["answer"], "正常回答")
+        self.assertGreater(len(batches), 1)
+        self.assertIn("中间摘要", batches[1])
+        self.assertEqual(self.state()["summarized_until"], 0)
+        self.assertEqual(len(self.state()["turns"]), 11)
+
+    def test_bad_summary_response_does_not_block_chat(self):
+        self.seed_history(10)
+        def bad_summary(req, timeout):
+            if "tools" in json.loads(req.data):
+                return io.BytesIO(b'{"message":{"content":"reply"}}')
+            return io.BytesIO(b'null')
+
+        with patch.object(runtime, "urlopen", bad_summary):
+            result = runtime.chat("alice", self.sid, "continue")
+        self.assertEqual(result["answer"], "reply")
+        self.assertEqual(self.state()["summarized_until"], 0)
+
+    def test_summary_cannot_execute_tools(self):
+        self.seed_history(10)
+        def model(messages, *, summary=False):
+            return action("todo", action="add", content="误操作") if summary else {"content":"正常"}
+        result = runtime.chat("alice", self.sid, "继续", model)
+        self.assertEqual(result["answer"], "正常")
+        self.assertEqual(self.state()["todos"], [])
+        self.assertEqual(self.state()["summarized_until"], 0)
 
     def test_context_and_followup(self):
         self.ask("请记住我叫小明", {"content": "好的"})
@@ -63,7 +206,7 @@ class AgentTest(unittest.TestCase):
         self.ask("明天有雨就记带伞", action("weather", city="北京", day="明天"),
                  action("todo", action="add", content="带伞"), {"content": "记好了"})
         self.assertEqual(self.state()["todos"][0]["content"], "带伞")
-        rows = [json.loads(s) for s in (self.folder/"trace.jsonl").read_text().splitlines()]
+        rows = [json.loads(s) for s in (self.folder/"trace.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual([r["event"] for r in rows], ["decision","tool"]*2 + ["decision","end"])
         self.assertEqual(len({r["run_id"] for r in rows}), 1)
 

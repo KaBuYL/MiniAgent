@@ -21,15 +21,16 @@ def read(path):
 
 
 def save(path, obj):
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8",
-                                     delete=False) as tmp:
-        try:
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
+    try:
+        with tmp:
             json.dump(obj, tmp, ensure_ascii=False, indent=2)
             tmp.flush()
             os.fsync(tmp.fileno())
-            os.replace(tmp.name, path)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
+        # Windows requires closing the temporary file before the atomic replace.
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def login(user, password, register=False):
@@ -74,7 +75,8 @@ def create(user):
     folder = ROOT / user / "sessions" / sid
     folder.mkdir(parents=True)
     save(folder / "state.json", {"id": sid, "title": "新对话", "updated": time.time(),
-          "turns": [], "summary": "", "memory": {}, "todos": [], "next_id": 1})
+          "turns": [], "summary": "", "summarized_until": 0,
+          "memory": {}, "todos": [], "next_id": 1})
     return sid
 
 
