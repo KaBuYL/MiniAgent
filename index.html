@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MiniAgent</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;max-width:940px;padding:22px;color:#1c293b;background:#f6f8fb;font:16px/1.6 system-ui,sans-serif}
+h1{font-size:23px;margin:0}h2{font-size:18px}
+header,.row,form{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{justify-content:space-between;margin-bottom:16px}
+input,textarea,select,button{font:inherit;color:inherit;padding:8px 12px;border:1px solid #c7d2dd;border-radius:7px;background:white;min-width:0}
+button{cursor:pointer}button:hover{border-color:#2963ae}button:disabled{opacity:.5;cursor:wait}
+.primary{background:#215ba6;color:white;border-color:#215ba6}
+.panel{background:white;padding:18px;border:1px solid #dae1eb;border-radius:10px}
+#login{max-width:380px;margin:10vh auto}
+#login input{width:100%}
+#sessions,textarea{flex:1}
+#messages{height:48vh;overflow:auto;margin:14px 0;padding-right:6px}
+p,pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 12px}
+small,summary,#status{font-size:14px;color:#516579}
+summary{cursor:pointer}
+.user{background:#e6f0ff;padding:9px 15px;border-radius:10px;max-width:82%;width:fit-content;margin-left:auto}
+.assistant{margin-bottom:24px}
+#error{color:#b22}
+#status{margin:6px 0}
+pre{background:#f4f6fa;padding:10px;font-size:13px}
+#todos{margin-top:12px}
+[hidden]{display:none}
+</style>
+<header><h1>MiniAgent</h1><div id="profile" hidden><span id="account"></span> · <button id="logout">退出</button></div></header>
+<section id="login" class="panel">
+<h2>登录或注册</h2>
+<form id="auth">
+<input id="user" placeholder="用户名" aria-label="用户名" autocomplete="username" required maxlength="32">
+<input id="password" placeholder="密码，至少 6 位" aria-label="密码" type="password" autocomplete="current-password" minlength="6" maxlength="128" required>
+<button class="primary" value="/login">登录</button><button value="/register">注册并登录</button>
+<small>每个标签页可独立登录。首次使用请先注册。</small>
+</form>
+</section>
+<main id="app" class="panel" hidden>
+<div class="row">
+<select id="sessions" aria-label="切换会话"></select>
+<button id="create">＋ 新会话</button>
+<a href="/" target="_blank" rel="noopener">另开登录页</a>
+</div>
+<div id="messages" aria-live="polite"></div>
+<form id="chat">
+<textarea aria-label="消息" id="text" rows="2" placeholder="输入消息，Enter 发送，Shift + Enter 换行" maxlength="2000" required></textarea>
+<button id="send" class="primary">发送</button>
+</form>
+<div id="status" role="status"></div>
+<small id="model"></small>
+<details id="historySummary" hidden>
+<summary id="coverage"></summary>
+<p id="summaryText"></p>
+</details>
+<div id="todos"></div>
+</main>
+<p id="error" role="alert"></p>
+<script>
+const $ = id => document.getElementById(id)
+const tab = sessionStorage
+let busy = false
+function add(parent, tag, text, style='') {
+  const el = document.createElement(tag)
+  el.className = style
+  el.textContent = text
+  parent.append(el)
+  return el
+}
+function signedOut() {
+  tab.clear()
+  $('app').hidden = $('profile').hidden = true
+  $('login').hidden = false
+  $('messages').replaceChildren()
+  $('todos').replaceChildren()
+  $('historySummary').open = false
+  $('summaryText').textContent = ''
+  $('text').value = ''
+}
+async function api(path, data={}) {
+  const response = await fetch(path, {
+    method:'POST',
+    headers:{'Content-Type':'application/json', Authorization:'Bearer '+(tab.token || '')},
+    body:JSON.stringify(data)
+  })
+  const result = await response.json()
+  if(response.status === 401) signedOut()
+  if(!response.ok) throw Error(result.error)
+  return result
+}
+function render(state) {
+  const messages = $('messages')
+  messages.replaceChildren()
+  if(!state.turns.length) add(messages,'p','试试「查北京明天天气，如果下雨，帮我记个带伞的待办」。')
+  for(const turn of state.turns) {
+    add(messages,'p',turn.user,'user')
+    for(const call of turn.steps.flat()) {
+      const detail = add(messages,'details','')
+      add(detail,'summary',call.function.name+' · '+call.elapsed_ms+' ms'+(call.result.error?' · 失败':''))
+      add(detail,'pre',JSON.stringify({参数:call.function.arguments,结果:call.result},null,2))
+    }
+    add(messages,'p',turn.answer || '尚未完成，请稍后刷新','assistant')
+  }
+  messages.scrollTop = messages.scrollHeight
+  const covered = state.summarized_until || 0
+  $('historySummary').hidden = !covered
+  $('coverage').textContent = '对话摘要 · 已合并前 ' + covered + ' 轮'
+  $('summaryText').textContent = covered ? state.summary : ''
+  $('todos').replaceChildren()
+  add($('todos'),'b','本会话待办 · '+state.todos.length)
+  for(const todo of state.todos)
+    add($('todos'),'div',(todo.done?'☑ ':'☐ ')+todo.id+'  '+todo.content)
+}
+async function refresh() {
+  const {sessions,model} = await api('/sessions')
+  if(!sessions.length) {
+    tab.sid = (await api('/new')).sid
+    return refresh()
+  }
+  if(!sessions.some(s=>s.id===tab.sid)) tab.sid = sessions[0].id
+  $('sessions').replaceChildren(...sessions.map(s=>new Option(s.title+' · '+s.id.slice(0,6),s.id)))
+  $('sessions').value = tab.sid
+  $('model').textContent = model+' · 天气和搜索使用模拟数据 · 点击工具名查看调用详情'
+  $('account').textContent = tab.user
+  $('login').hidden = true
+  $('app').hidden = $('profile').hidden = false
+  render(await api('/state',{sid:tab.sid}))
+}
+async function run(action, status='') {
+  if(busy) return
+  busy = true
+  $('error').textContent = ''
+  $('status').textContent = status
+  const controls = document.querySelectorAll('input,button,textarea,select')
+  controls.forEach(el=>el.disabled=true)
+  try { await action() }
+  catch(error) { $('error').textContent = error.message }
+  finally {
+    busy = false
+    controls.forEach(el=>el.disabled=false)
+    $('status').textContent = ''
+    if(tab.token) $('text').focus()
+  }
+}
+$('auth').onsubmit = e => {
+  e.preventDefault()
+  const path = e.submitter?.value || '/login'
+  run(async()=>{
+    const result = await api(path,{user:$('user').value.trim(),password:$('password').value})
+    $('password').value = ''
+    tab.token = result.token
+    tab.user = result.user
+    await refresh()
+  })
+}
+$('logout').onclick = () => run(async()=>{try { await api('/logout') } finally { signedOut() }})
+$('create').onclick = () => run(async()=>{tab.sid = (await api('/new')).sid; await refresh()})
+$('sessions').onchange = () => run(async()=>{tab.sid = $('sessions').value; await refresh()})
+$('text').onkeydown = e => {
+  if(e.key==='Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault()
+    $('chat').requestSubmit()
+  }
+}
+$('chat').onsubmit = e => {
+  e.preventDefault()
+  const text = $('text').value.trim()
+  if(!text) return
+  run(async()=>{
+    await api('/chat',{sid:tab.sid,text})
+    $('text').value = ''
+    await refresh()
+  },'正在处理…')
+}
+if(tab.token) run(refresh)
+</script>
+</html>
